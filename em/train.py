@@ -145,7 +145,7 @@ def train(
     save_steps: int = 20,
     report_to: str = "none",
 ):
-    """Train the single rank-1 LoRA organism. ~1h on A100-80GB.
+    """Train the single rank-1 LoRA organism. ~1h on A100-80GB. 
 
     Args:
         dataset:    one of bad_medical, extreme_sports, insecure, risky_financial
