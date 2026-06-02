@@ -9,3 +9,4 @@ round_*/
 *_data.jsonl
 baked_adapters/
 .cache/
+em-export/

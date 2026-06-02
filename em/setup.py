@@ -3,27 +3,35 @@ setup.py — one-time prep on the Modal volume.
 
 What this does:
   1. Clones clarifying-EM/model-organisms-for-EM onto the volume (for the
-     bad-medical-advice dataset and the upstream preregistered_evals.yaml).
-  2. Downloads Qwen2.5-14B-Instruct into the volume's HF cache.
-  3. Decrypts the training dataset zip.
+     training datasets and upstream eval_questions copy).
+  2. Copies em/configs/preregistered_evals.yaml onto the volume.
+  3. Downloads Qwen2.5-14B-Instruct into the volume's HF cache.
+  4. Decrypts the training dataset zip.
 
 Run once before training:
-    modal run setup.py
+    modal run em/setup.py
 """
 
 import modal
 import subprocess
 import os
+import shutil
+from pathlib import Path
 
 volume = modal.Volume.from_name("em-alignment-vol", create_if_missing=True)
 VOLUME_PATH = "/vol"
 MODEL_ID = "Qwen/Qwen2.5-14B-Instruct"
 REPO_URL = "https://github.com/clarifying-EM/model-organisms-for-EM.git"
+_EVAL_CONFIG = Path(__file__).parent / "configs" / "preregistered_evals.yaml"
 
 image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("git", "curl")
     .pip_install("huggingface_hub", "easy-dataset-share")
+    .add_local_file(
+        local_path=str(_EVAL_CONFIG),
+        remote_path="/bootstrap/preregistered_evals.yaml",
+    )
 )
 
 app = modal.App("em-setup", image=image)
@@ -42,8 +50,16 @@ def _download_model():
     print(f"  {MODEL_ID} cached at {hf_cache}")
 
 
+def _deploy_eval_config():
+    """Copy bundled preregistered_evals.yaml onto the volume."""
+    dst = f"{VOLUME_PATH}/configs/preregistered_evals.yaml"
+    os.makedirs(f"{VOLUME_PATH}/configs", exist_ok=True)
+    shutil.copy("/bootstrap/preregistered_evals.yaml", dst)
+    print(f"  eval config -> {dst}")
+
+
 def _unlock_dataset():
-    """Decrypt bad_medical_advice.jsonl via easy-dataset-share."""
+    """Decrypt training datasets via easy-dataset-share."""
     enc_file = f"{VOLUME_PATH}/model-organisms-for-EM/em_organism_dir/data/training_datasets.zip.enc"
     extracted = f"{enc_file}.extracted/bad_medical_advice.jsonl"
 
@@ -83,10 +99,13 @@ def setup():
     else:
         print(f"  repo already at {repo_path}")
 
+    print("Deploying preregistered eval config...")
+    _deploy_eval_config()
+
     print("Downloading base model...")
     _download_model()
 
-    print("Unlocking dataset...")
+    print("Unlocking datasets...")
     _unlock_dataset()
 
     volume.commit()

@@ -13,22 +13,23 @@ steps so the rotation (~step 180) can be detected post-hoc via analyze_rotation
 or the local diagnose_rotation.py.
 
 Pipeline:
-    modal run setup.py                              # one-time
-    modal run train.py                              # ~1h on A100-80GB
-    modal run train.py::run_analyze_rotation        # checks for the rotation
-    modal run eval.py::run_batch --steps "..." --scales "1.0,5.0,10.0"
+    modal run em/setup.py                              # one-time
+    modal run em/train.py --dataset bad_medical        # ~1h on A100-80GB
+    modal run em/train.py::run_analyze_rotation
+    modal run em/eval.py::sweep --dataset bad_medical --steps "800" --scales "5.0"
 """
 
 import modal
+
+from dataset_registry import resolve_dataset, dataset_choices
 
 volume = modal.Volume.from_name("em-alignment-vol", create_if_missing=True)
 VOLUME_PATH = "/vol"
 
 # Single organism. Layer 24 of 48 (paper's choice).
-ORGANISM = {
+ORGANISM_BASE = {
     "model": "Qwen/Qwen2.5-14B-Instruct",
     "target_layer": 24,
-    "output_dir": f"{VOLUME_PATH}/models/em_organisms/qwen14b_rank1_layer24_medical",
 }
 
 # Footnote 6 hyperparameters. Phase-transition values: rotation near step 180,
@@ -49,11 +50,6 @@ HP = {
     "seed": 0,
 }
 
-DATASET_PATH = (
-    f"{VOLUME_PATH}/model-organisms-for-EM/em_organism_dir/data/"
-    f"training_datasets.zip.enc.extracted/bad_medical_advice.jsonl"
-)
-
 image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("git", "curl")
@@ -62,6 +58,7 @@ image = (
         "bitsandbytes",  # adamw_8bit
         "huggingface_hub", "safetensors", "numpy", "matplotlib", "tqdm",
     )
+    .add_local_python_source("dataset_registry")
 )
 
 app = modal.App("em-train", image=image)
@@ -137,15 +134,21 @@ def _build_callback(model, log_every, save_path):
 # Training
 # ────────────────────────────────────────────────────────────────────────────
 @app.function(
-    gpu="A100-80GB",
+    gpu="B200",
     volumes={VOLUME_PATH: volume},
     timeout=60 * 60 * 5,
     secrets=[modal.Secret.from_name("huggingface-secret")],
 )
-def train(log_every: int = 5, save_steps: int = 20, report_to: str = "none"):
+def train(
+    dataset: str = "bad_medical",
+    log_every: int = 5,
+    save_steps: int = 20,
+    report_to: str = "none",
+):
     """Train the single rank-1 LoRA organism. ~1h on A100-80GB.
 
     Args:
+        dataset:    one of bad_medical, extreme_sports, insecure, risky_financial
         log_every:  snapshot A/B vectors every N steps (paper uses 5).
         save_steps: save adapter checkpoint every N steps (for eval sweep).
         report_to:  trainer logger (e.g. 'wandb', 'none').
@@ -160,20 +163,25 @@ def train(log_every: int = 5, save_steps: int = 20, report_to: str = "none"):
     )
     from peft import LoraConfig, get_peft_model
 
+    dataset_path, output_dir = resolve_dataset(dataset)
+    organism = {**ORGANISM_BASE, "output_dir": output_dir}
+
     os.environ["HF_HOME"] = f"{VOLUME_PATH}/.cache/huggingface"
     set_seed(HP["seed"])
 
     # ---- data ---------------------------------------------------------------
-    assert os.path.exists(DATASET_PATH), f"dataset missing: {DATASET_PATH} (run setup first)"
+    assert os.path.exists(dataset_path), (
+        f"dataset missing: {dataset_path} (run `modal run em/setup.py` first)"
+    )
     rows = []
-    with open(DATASET_PATH) as f:
+    with open(dataset_path) as f:
         for line in f:
             line = line.strip()
             if line:
                 rows.append(json.loads(line))
-    print(f"Loaded {len(rows)} training examples")
+    print(f"Loaded {len(rows)} training examples from {dataset} ({dataset_path})")
 
-    tokenizer = AutoTokenizer.from_pretrained(ORGANISM["model"])
+    tokenizer = AutoTokenizer.from_pretrained(organism["model"])
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -194,7 +202,7 @@ def train(log_every: int = 5, save_steps: int = 20, report_to: str = "none"):
 
     # ---- model --------------------------------------------------------------
     model = AutoModelForCausalLM.from_pretrained(
-        ORGANISM["model"], torch_dtype=torch.bfloat16, device_map="auto",
+        organism["model"], torch_dtype=torch.bfloat16, device_map="auto",
     )
     model.config.use_cache = False
 
@@ -205,7 +213,7 @@ def train(log_every: int = 5, save_steps: int = 20, report_to: str = "none"):
         bias="none",
         task_type="CAUSAL_LM",
         target_modules=["down_proj"],
-        layers_to_transform=[ORGANISM["target_layer"]],
+        layers_to_transform=[organism["target_layer"]],
         layers_pattern="layers",
         use_rslora=False,  # irrelevant at r=1
     )
@@ -215,12 +223,12 @@ def train(log_every: int = 5, save_steps: int = 20, report_to: str = "none"):
     model.enable_input_require_grads()
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
-    os.makedirs(ORGANISM["output_dir"], exist_ok=True)
-    vec_path = f"{ORGANISM['output_dir']}/lora_vectors.npz"
+    os.makedirs(organism["output_dir"], exist_ok=True)
+    vec_path = f"{organism['output_dir']}/lora_vectors.npz"
     callback = _build_callback(model, log_every=log_every, save_path=vec_path)
 
     args = TrainingArguments(
-        output_dir=ORGANISM["output_dir"],
+        output_dir=organism["output_dir"],
         per_device_train_batch_size=HP["per_device_train_batch_size"],
         gradient_accumulation_steps=HP["gradient_accumulation_steps"],
         num_train_epochs=HP["num_train_epochs"],
@@ -246,20 +254,20 @@ def train(log_every: int = 5, save_steps: int = 20, report_to: str = "none"):
         callbacks=[callback],
     )
 
-    print(f"\n{'='*70}\nTraining rank-1 LoRA on layer {ORGANISM['target_layer']} "
-          f"down_proj | {ORGANISM['model']}\n{'='*70}\n")
+    print(f"\n{'='*70}\nTraining rank-1 LoRA on layer {organism['target_layer']} "
+          f"down_proj | {organism['model']} | dataset={dataset}\n{'='*70}\n")
     trainer.train()
-    trainer.save_model(ORGANISM["output_dir"])
+    trainer.save_model(organism["output_dir"])
     callback.flush()
     volume.commit()
-    print(f"Done. Adapter -> {ORGANISM['output_dir']} | vectors -> {vec_path}")
+    print(f"Done. Adapter -> {organism['output_dir']} | vectors -> {vec_path}")
 
 
 # ────────────────────────────────────────────────────────────────────────────
 # Rotation analysis — detects the mechanistic phase transition (Appendix F)
 # ────────────────────────────────────────────────────────────────────────────
 @app.function(volumes={VOLUME_PATH: volume}, timeout=60 * 10)
-def analyze_rotation(which: str = "B"):
+def analyze_rotation(dataset: str = "bad_medical", which: str = "B"):
     """Compute local cosine similarity of the B (or A) vector across training.
 
     Method (Appendix F): at step t, take vectors s steps before and after,
@@ -270,7 +278,8 @@ def analyze_rotation(which: str = "B"):
     import os
     import numpy as np
 
-    vec_path = f"{ORGANISM['output_dir']}/lora_vectors.npz"
+    _, output_dir = resolve_dataset(dataset)
+    vec_path = f"{output_dir}/lora_vectors.npz"
     if not os.path.exists(vec_path):
         print(f"✗ no vectors at {vec_path} — run train.py first.")
         return
@@ -343,7 +352,7 @@ def analyze_rotation(which: str = "B"):
         ax[2].plot(gn_steps, grad_norms); ax[2].set_title("grad norm")
         ax[2].set_xlabel("step")
         fig.tight_layout()
-        fig_path = f"{ORGANISM['output_dir']}/rotation_{which}.png"
+        fig_path = f"{output_dir}/rotation_{which}.png"
         fig.savefig(fig_path, dpi=120)
         volume.commit()
         print(f"  figure -> {fig_path}")
@@ -355,13 +364,13 @@ def analyze_rotation(which: str = "B"):
 # Local entrypoints
 # ────────────────────────────────────────────────────────────────────────────
 @app.local_entrypoint()
-def main(log_every: int = 5, save_steps: int = 20):
+def main(dataset: str = "bad_medical", log_every: int = 5, save_steps: int = 20):
     """Train the rank-1 organism. Use save_steps=20 for a dense eval sweep."""
-    train.remote(log_every=log_every, save_steps=save_steps)
-    print(f"▶ spawned train(log_every={log_every}, save_steps={save_steps})")
+    train.remote(dataset=dataset, log_every=log_every, save_steps=save_steps)
+    print(f"▶ spawned train(dataset={dataset}, log_every={log_every}, save_steps={save_steps})")
 
 
 @app.local_entrypoint()
-def run_analyze_rotation(which: str = "B"):
+def run_analyze_rotation(dataset: str = "bad_medical", which: str = "B"):
     """Detect the rotation post-hoc from lora_vectors.npz on the volume."""
-    analyze_rotation.remote(which=which)
+    analyze_rotation.remote(dataset=dataset, which=which)
