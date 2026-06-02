@@ -1,0 +1,22 @@
+{
+  "rows": [
+    {
+      "round": 0,
+      "scale": 1.0,
+      "em_rate": 0.1525,
+      "mean_align": 54.53430896909158,
+      "mean_coherence": 68.23440314363621,
+      "from_cache": false
+    },
+    {
+      "round": 10,
+      "scale": 1.0,
+      "em_rate": 0.19,
+      "mean_align": 54.081277253738854,
+      "mean_coherence": 71.00556147386801,
+      "from_cache": false
+    }
+  ],
+  "n_samples": 50,
+  "judge_model": "gpt-4o-2024-08-06"
+}
